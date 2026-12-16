@@ -6,7 +6,6 @@ import importlib.util
 import io
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -43,8 +42,6 @@ class FakeGitHub:
             return {"object": {"sha": self.head}}
         if path.endswith("/git/commits/parent"):
             return {"tree": {"sha": "base-tree"}}
-        if path.endswith("/actions/secrets/GH_PAT"):
-            return {"name": "GH_PAT"}
         if path.endswith("/git/blobs"):
             return {"sha": deploy.git_blob_sha(base64.b64decode(body["content"]))}
         if path.endswith("/git/trees"):
@@ -85,9 +82,8 @@ class DeploymentTests(unittest.TestCase):
         return deploy.snapshot(self.root, TOKEN)
 
     def run_deploy(self, api):
-        with redirect_stdout(self.output), patch.object(deploy, "set_secret") as secret:
-            deploy.deploy(api, TOKEN, self.files(), "go-gost/gost", "gh")
-        secret.assert_called_once_with(TOKEN, "pat-owner/gost", "gh")
+        with redirect_stdout(self.output):
+            deploy.deploy(api, self.files(), "go-gost/gost")
 
     def test_upload_scope_preserves_bytes_and_includes_hidden_files(self):
         files = self.files()
@@ -133,23 +129,6 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(deploy.main(["--source", str(self.root)]), 1)
         api.assert_not_called()
 
-    def test_secret_is_stdin_only_and_ambient_account_is_overridden(self):
-        with patch.dict(os.environ, {"GH_TOKEN": "wrong", "GH_DEBUG": "api", "GH_HOST": "elsewhere"}), patch.object(deploy.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
-            deploy.set_secret(TOKEN, "pat-owner/gost", "gh")
-        args, kwargs = run.call_args
-        self.assertNotIn(TOKEN, " ".join(args[0]))
-        self.assertEqual(kwargs["input"], TOKEN.encode())
-        self.assertEqual(kwargs["env"]["GH_TOKEN"], TOKEN)
-        self.assertEqual(kwargs["env"]["GH_HOST"], "github.com")
-        self.assertNotIn("GH_DEBUG", kwargs["env"])
-
-    def test_secret_failure_redacts_token(self):
-        with patch.object(deploy.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", TOKEN.encode())):
-            with self.assertRaises(deploy.DeployError) as exc:
-                deploy.set_secret(TOKEN, "pat-owner/gost", "gh")
-        self.assertNotIn(TOKEN, str(exc.exception))
-
     def test_existing_repo_single_commit_keeps_remote_files(self):
         api = FakeGitHub()
         self.run_deploy(api)
@@ -178,7 +157,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(deploy.resolve_repo(api, "pat-owner/gost", "go-gost/gost")[2], "ready")
         sleep.assert_called_once_with(3)
 
-    def test_unchanged_snapshot_updates_secret_without_commit(self):
+    def test_unchanged_snapshot_does_not_create_commit(self):
         api = FakeGitHub(unchanged=True)
         self.run_deploy(api)
         self.assertFalse(any(method == "PATCH" or path.endswith("/git/commits") for method, path, _ in api.calls))
@@ -190,13 +169,6 @@ class DeploymentTests(unittest.TestCase):
         updates = [body for method, _, body in api.calls if method == "PATCH"]
         self.assertEqual(updates, [{"sha": "new-commit", "force": False}])
         self.assertEqual(api.head, "concurrent-commit")
-
-    def test_secret_failure_prevents_code_upload(self):
-        api = FakeGitHub()
-        with patch.object(deploy, "set_secret", side_effect=deploy.DeployError("permission denied")), redirect_stdout(self.output):
-            with self.assertRaises(deploy.DeployError):
-                deploy.deploy(api, TOKEN, self.files(), "go-gost/gost", "gh")
-        self.assertFalse(any(method != "GET" for method, _, _ in api.calls))
 
 
 if __name__ == "__main__":

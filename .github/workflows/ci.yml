@@ -1,9 +1,15 @@
 on:
   workflow_dispatch:
+    inputs:
+      azure_retry:
+        description: 已重试次数（手动启动时保留 0）
+        type: choice
+        default: '0'
+        options: ['0', '1', '2', '3']
 
 concurrency:
   group: go-tunnel-client
-  cancel-in-progress: true
+  cancel-in-progress: ${{ inputs.azure_retry == '0' }}
 
 permissions:
   actions: write
@@ -18,6 +24,82 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: 确认 Runner 位于 Azure
+        id: runner-cloud
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def find_setup_info():
+              pid = os.getppid()
+              while pid > 1:
+                  process = Path('/proc') / str(pid)
+                  executable = (process / 'exe').readlink()
+                  if executable.name == 'Runner.Worker':
+                      return executable.parents[1] / '.setup_info'
+
+                  status = (process / 'status').read_text()
+                  parent = re.search(r'^PPid:[ \t]+(\d+)$', status, re.MULTILINE)
+                  if parent is None:
+                      break
+                  pid = int(parent[1])
+              raise OSError('找不到 Runner.Worker 进程')
+
+          def read_cloud():
+              # GitHub 的 Set up job 从同一个文件读取 Runner Image Provisioner。
+              groups = json.loads(find_setup_info().read_text(encoding='utf-8-sig'))
+              if not isinstance(groups, list):
+                  raise ValueError('.setup_info 格式无效')
+              for entry in groups:
+                  if not isinstance(entry, dict):
+                      continue
+                  group = {key.lower(): value for key, value in entry.items()}
+                  detail = group.get('detail')
+                  if group.get('group') != 'Runner Image Provisioner' or not isinstance(detail, str):
+                      continue
+                  for line in detail.splitlines():
+                      line = line.strip()
+                      if line.startswith('Cloud:'):
+                          return line.removeprefix('Cloud:').strip()
+              return ''
+
+          try:
+              cloud = read_cloud()
+          except (OSError, ValueError) as exc:
+              raise SystemExit(f'无法确认 Runner 的 Cloud：{exc}')
+
+          if not cloud:
+              raise SystemExit('Runner Image Provisioner 缺少 Cloud 字段')
+          provider = cloud.casefold()
+          if provider in {'aws', 'amazon', 'amazon web services'}:
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                  output.write('retry=true\n')
+          if provider != 'azure':
+              raise SystemExit(f'需要 Azure Runner，实际 Cloud 为 {cloud!r}')
+          print(f'Cloud: {cloud}')
+          PY
+
+      - name: 分配到 AWS 时立即重派
+        if: ${{ failure() && steps.runner-cloud.outputs.retry == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AZURE_RETRY: ${{ inputs.azure_retry }}
+        run: |
+          case "$AZURE_RETRY" in
+            0|1|2) next_retry=$((AZURE_RETRY + 1)) ;;
+            3) echo '::error::已重派 3 次，仍未分配到 Azure Runner'; exit 1 ;;
+            *) echo '::error::无效的 Azure 重试次数'; exit 1 ;;
+          esac
+
+          echo "立即重派 CI（第 ${next_retry}/3 次）"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            --raw-field "azure_retry=$next_retry"
+
       - uses: actions/checkout@v6
 
       - name: 恢复编译缓存
@@ -46,7 +128,7 @@ jobs:
 
       - name: 运行Linux
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           grep -q '^#\?PasswordAuthentication' /etc/ssh/sshd_config \
             && sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
@@ -71,7 +153,7 @@ jobs:
 
           (
             sleep $((355 * 60))
-            gh workflow run ci.yml --ref "${GITHUB_REF_NAME}"
+            gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
             sleep 10
           ) &
 

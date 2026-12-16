@@ -8,9 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import subprocess
 import sys
 import time
 import urllib.error
@@ -170,38 +168,13 @@ def resolve_repo(api, target, upstream):
             time.sleep(3)
 
 
-def set_secret(token, target, gh):
-    env = dict(os.environ)
-    for key in list(env):
-        if key.upper() in {
-            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GH_DEBUG", "GH_HOST", "GH_REPO", "GH_FORCE_TTY",
-        }:
-            del env[key]
-    env.update(GH_TOKEN=token, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
-    try:
-        result = subprocess.run(
-            [gh, "secret", "set", "GH_PAT", "--app", "actions", "--repo", f"github.com/{target}"],
-            input=token.encode("ascii"), capture_output=True, env=env, timeout=60,
-        )
-    except subprocess.TimeoutExpired:
-        raise DeployError("Setting GH_PAT timed out; check the remote secret before retrying.") from None
-    if result.returncode:
-        detail = redact(result.stderr.decode("utf-8", errors="replace"), token).strip()
-        raise DeployError(f"Could not set Actions secret GH_PAT: {detail}")
-
-
-def deploy(api, token, files, upstream, gh):
+def deploy(api, files, upstream):
     owner = api.request("GET", "/user")["login"]
     target = f"{owner}/gost"
     _, branch, parent = resolve_repo(api, target, upstream)
     prefix = f"/repos/{target}"
     print(f"Target: https://github.com/{target} (branch: {branch})", flush=True)
     base = api.request("GET", f"{prefix}/git/commits/{parent}")["tree"]["sha"]
-    set_secret(token, target, gh)
-    if api.request("GET", f"{prefix}/actions/secrets/GH_PAT").get("name") != "GH_PAT":
-        raise DeployError("Actions secret metadata verification failed.")
-    print("Actions secret GH_PAT: updated and metadata verified.", flush=True)
     entries = []
     for name, data in files.items():
         blob = api.request("POST", f"{prefix}/git/blobs", {
@@ -247,10 +220,7 @@ def main(argv=None):
         if args.dry_run:
             print(f"Local preview complete. GH_PAT: {'present (not authenticated)' if token else 'missing or empty'}. No network requests made.")
             return 0
-        gh = shutil.which("gh")
-        if not gh:
-            raise DeployError("GitHub CLI (gh) is required to encrypt and upload the Actions secret.")
-        deploy(GitHub(token), token, files, args.upstream, gh)
+        deploy(GitHub(token), files, args.upstream)
         return 0
     except (DeployError, OSError, UnicodeError, ValueError, KeyError) as exc:
         # Never dump API bodies, subprocess environments or tracebacks containing secrets.
